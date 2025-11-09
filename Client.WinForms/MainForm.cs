@@ -1,0 +1,38 @@
+using System;using System.Collections.Generic;using System.Drawing;using System.IO;using System.Net.Security;using System.Net.Sockets;using System.Text;using System.Text.Json;using System.Threading.Tasks;using System.Windows.Forms;using Shared;
+namespace Client.WinForms;
+public class MainForm:Form{
+    private TcpClient? _tcp; private SslStream? _ssl; private StreamReader? _reader; private StreamWriter? _writer;
+    private int _size=15; private string[,] _board=new string[15,15]; private string _mark="?"; private int _turn=0; private int _rx=0,_ro=0; private bool _connected=false; private List<Point> _winLine=new();
+    private Panel boardPanel=new Panel(); private Button btnConnect=new Button(); private Button btnQueue=new Button(); private Label lblInfo=new Label(); private Label lblClock=new Label();
+    public MainForm(){Text="Gomoku TLS Client (WinForms)"; Width=900; Height=700; DoubleBuffered=true;
+        boardPanel.Location=new Point(20,50); boardPanel.Size=new Size(600,600); boardPanel.BackColor=Color.White; boardPanel.Paint+=BoardPanel_Paint; boardPanel.MouseClick+=BoardPanel_MouseClick;
+        btnConnect.Text="Connect"; btnConnect.Location=new Point(650,50); btnConnect.Click+=async(_,__)=>await ConnectAsync();
+        btnQueue.Text="Join Queue"; btnQueue.Location=new Point(650,90); btnQueue.Visible=false; btnQueue.Click+=async(_,__)=>await SendAsync(new NetMsg(MsgKind.JoinQueue));
+        lblInfo.Text="Connecting..."; lblInfo.Location=new Point(20,20); lblInfo.AutoSize=true; lblClock.Text="Turn: - | X=0.0s, O=0.0s"; lblClock.Location=new Point(650,130); lblClock.AutoSize=true;
+        Controls.AddRange(new Control[]{boardPanel,btnConnect,btnQueue,lblInfo,lblClock});
+        for(int i=0;i<15;i++) for(int j=0;j<15;j++) _board[i,j]="."; Shown+=async(_,__)=>await ConnectAsync();}
+    private async Task ConnectAsync(){ if(_connected)return; lblInfo.Text="Connecting...";
+        string host=Environment.GetEnvironmentVariable("HOST")??"127.0.0.1"; int port=int.TryParse(Environment.GetEnvironmentVariable("PORT"),out var p)?p:5005; string? thumb=Environment.GetEnvironmentVariable("SERVER_THUMBPRINT"); bool insecure=Environment.GetEnvironmentVariable("INSECURE")=="1";
+        _tcp=new TcpClient(); await _tcp.ConnectAsync(host,port); _ssl=new SslStream(_tcp.GetStream(),false,(s,cert,chain,err)=>{ if(insecure) return true; if(cert==null) return false; var t=cert.GetCertHashString(); if(!string.IsNullOrWhiteSpace(thumb)&&t.Equals(thumb,StringComparison.OrdinalIgnoreCase)) return true; MessageBox.Show($"TLS: server thumbprint {t}\nSet SERVER_THUMBPRINT or INSECURE=1 for demo.","TLS",MessageBoxButtons.OK,MessageBoxIcon.Warning); return false; }); await _ssl.AuthenticateAsClientAsync(host);
+        _reader=new StreamReader(_ssl,Encoding.UTF8); _writer=new StreamWriter(_ssl,Encoding.UTF8){AutoFlush=true}; _connected=true; lblInfo.Text=$"Connected to {host}:{port}"; btnQueue.Visible=true; btnConnect.Enabled=false; _=Task.Run(RecvLoop); await SendAsync(new NetMsg(MsgKind.Hello)); }
+    private async Task RecvLoop(){ try{ while(_reader!=null){ var line=await _reader.ReadLineAsync(); if(line==null) break; var msg=JsonSerializer.Deserialize<NetMsg>(line,Shared.Jsonl.Options)!; BeginInvoke(new Action(()=>OnMessage(msg))); } } catch(Exception ex){ BeginInvoke(new Action(()=> lblInfo.Text="Disconnected: "+ex.Message)); } }
+    private void OnMessage(NetMsg m){ switch(m.Kind){ case MsgKind.Hello: lblInfo.Text=$"Hello! Your id: {m.PlayerId}"; break; case MsgKind.JoinQueue: lblInfo.Text=m.Text??"Queued"; break; case MsgKind.Start: _size=m.Size??15; _board=new string[_size,_size]; for(int i=0;i<_size;i++) for(int j=0;j<_size;j++) _board[i,j]="."; _mark=m.YourMark??"?"; _turn=m.Turn??0; _rx=m.RemainXMs??0; _ro=m.RemainOMs??0; _winLine.Clear(); lblInfo.Text=$"Match started. You are '{_mark}'"; boardPanel.Invalidate(); UpdateClock(); break;
+        case MsgKind.BoardUpdate: _turn=m.Turn??_turn; _rx=m.RemainXMs??_rx; _ro=m.RemainOMs??_ro; if(m.Moves!=null){ for(int i=0;i<_size;i++) for(int j=0;j<_size;j++) _board[i,j]="."; foreach(var mv in m.Moves) _board[mv.X,mv.Y]=mv.Mark; } _winLine.Clear(); boardPanel.Invalidate(); UpdateClock(); break;
+        case MsgKind.Heartbeat: _turn=m.Turn??_turn; _rx=m.RemainXMs??_rx; _ro=m.RemainOMs??_ro; UpdateClock(); break;
+        case MsgKind.GameOver: UpdateClock(); if(m.Moves!=null && m.Moves.Count>0 && !string.IsNullOrEmpty(m.Winner)){ var last=m.Moves[^1]; _winLine=FindWinLine(last.X,last.Y,last.Mark); boardPanel.Invalidate(); } MessageBox.Show($"Game Over. Winner: {m.Winner}. {m.Text}","Result"); break;
+        case MsgKind.Error: var err=m.Error??"Error"; if(err.Contains("Unknown or invalid message")) lblInfo.Text=err; else MessageBox.Show(err,"Error",MessageBoxButtons.OK,MessageBoxIcon.Error); break; } }
+    private void UpdateClock(){ var side=_turn%2==0?"X":"O"; lblClock.Text=$"Turn: {side} | X={_rx/1000.0:F1}s, O={_ro/1000.0:F1}s"; }
+    private async Task SendAsync(NetMsg msg){ if(_writer==null) return; await _writer.WriteAsync(Shared.Jsonl.Encode(msg)); }
+    private async Task SendMove(int x,int y){ await SendAsync(new NetMsg(MsgKind.Move,X:x,Y:y)); }
+    private void BoardPanel_MouseClick(object? s, MouseEventArgs e){ var cell=CellSize(); int x=(e.X-PaddingLeft())/cell; int y=(e.Y-PaddingTop())/cell; if(x>=0&&x<_size&&y>=0&&y<_size) _=SendMove(x,y); }
+    private void BoardPanel_Paint(object? s, PaintEventArgs e){ var g=e.Graphics; g.SmoothingMode=System.Drawing.Drawing2D.SmoothingMode.AntiAlias; g.Clear(Color.White); var cell=CellSize(); var left=PaddingLeft(); var top=PaddingTop(); using var gridPen=new Pen(Color.LightGray);
+        for(int i=0;i<=_size;i++){ g.DrawLine(gridPen,left,top+i*cell,left+_size*cell,top+i*cell); g.DrawLine(gridPen,left+i*cell,top,left+i*cell,top+_size*cell); }
+        using var xPen=new Pen(Color.DarkRed,2f); using var oPen=new Pen(Color.DarkBlue,2f);
+        for(int y=0;y<_size;y++) for(int x=0;x<_size;x++){ var cx=left+x*cell+cell/2; var cy=top+y*cell+cell/2; var r=cell*0.35f; var v=_board[x,y]; if(v=="X"){ g.DrawLine(xPen,cx-r,cy-r,cx+r,cy+r); g.DrawLine(xPen,cx-r,cy+r,cx+r,cy-r);} else if(v=="O"){ g.DrawEllipse(oPen,cx-r,cy-r,r*2,r*2);} }
+        if(_winLine.Count>=5){ using var hiPen=new Pen(Color.LimeGreen,4f); var p0=CellCenter(_winLine[0],left,top,cell); var p4=CellCenter(_winLine[^1],left,top,cell); g.DrawLine(hiPen,p0,p4); using var dot=new SolidBrush(Color.FromArgb(80,Color.LimeGreen)); foreach(var pt in _winLine){ var c=CellCenter(pt,left,top,cell); float rr=cell*0.3f; g.FillEllipse(dot,c.X-rr,c.Y-rr,rr*2,rr*2);} } }
+    private PointF CellCenter(Point pt,int left,int top,int cell)=>new PointF(left+pt.X*cell+cell/2f,top+pt.Y*cell+cell/2f);
+    private int CellSize(){ int w=boardPanel.ClientSize.Width-20; int h=boardPanel.ClientSize.Height-20; return Math.Max(10,Math.Min(w,h)/_size);}
+    private int PaddingLeft()=>10; private int PaddingTop()=>10;
+    private List<Point> FindWinLine(int lx,int ly,string mark){ var res=new List<Point>(); int[][] dirs=new[]{new[]{1,0},new[]{0,1},new[]{1,1},new[]{1,-1}}; foreach(var d in dirs){ var seq=new List<Point>{new Point(lx,ly)}; int i=lx+d[0], j=ly+d[1]; while(InBounds(i,j)&&_board[i,j]==mark){seq.Add(new Point(i,j));i+=d[0];j+=d[1];} i=lx-d[0]; j=ly-d[1]; while(InBounds(i,j)&&_board[i,j]==mark){seq.Insert(0,new Point(i,j));i-=d[0];j-=d[1];} if(seq.Count>=5){int idx=seq.FindIndex(p=>p.X==lx&&p.Y==ly); int start=Math.Max(0,Math.Min(idx-4,seq.Count-5)); return seq.GetRange(start,5);} } return res; }
+    private bool InBounds(int x,int y)=>x>=0&&x<_size&&y>=0&&y<_size;
+}
